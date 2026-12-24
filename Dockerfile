@@ -2,7 +2,7 @@
 # Pinned to minor tag + immutable multi-arch manifest digest.
 # Intentionally pinned to 9.8 (while 9.9 is available) so GitHub Dependabot
 # immediately detects an update when testing.
-FROM registry.access.redhat.com/ubi9/ubi-minimal:9.8@sha256:f26ef64172ea61f5ac5ba4be8c5c738bf8760b22b3e5148ce7b40f7308ab32db
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9@sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d
 
 ARG APP_VERSION="1.0.0"
 ARG BUILD_DATE="unknown"
