@@ -1,0 +1,57 @@
+# GitHub Dependabot configuration
+# Documentation: https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+
+version: 2
+
+# Optional: Uncomment if you later migrate from the public Red Hat UBI registry
+# (registry.access.redhat.com) to the authenticated Red Hat registry (registry.redhat.io).
+# registries:
+#   redhat-registry:
+#     type: docker-registry
+#     url: registry.redhat.io
+#     username: ${{secrets.REDHAT_REGISTRY_USERNAME}}
+#     password: ${{secrets.REDHAT_REGISTRY_PASSWORD}}
+
+updates:
+  # 1. Monitor Dockerfile base images (Red Hat Container Catalog UBI 9)
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Europe/Madrid"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "docker"
+    commit-message:
+      prefix: "chore(docker)"
+    # Best practice: avoid automatic major OS jumps (e.g., UBI 9 -> UBI 10) without review
+    ignore:
+      - dependency-name: "registry.access.redhat.com/ubi9/ubi-minimal"
+        update-types:
+          - "version-update:semver-major"
+
+  # 2. Monitor GitHub Actions workflow dependencies (including SHA-pinned actions)
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Europe/Madrid"
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "github-actions"
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      github-actions-minor-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

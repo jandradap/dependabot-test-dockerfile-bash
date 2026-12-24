@@ -1,0 +1,8 @@
+.git
+.gitignore
+.github
+.hadolint.yaml
+openshift
+tests
+README.md
+*.md

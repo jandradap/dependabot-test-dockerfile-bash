@@ -1,0 +1,6 @@
+# Hadolint configuration enforcing Red Hat Container Catalog images and strict linting
+failure-threshold: warning
+
+trustedRegistries:
+  - registry.access.redhat.com
+  - registry.redhat.io

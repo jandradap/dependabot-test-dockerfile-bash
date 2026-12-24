@@ -1,0 +1,280 @@
+name: CI/CD - Build, Scan & Publish (OpenShift UBI9)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*.*.*"
+  pull_request:
+    branches:
+      - main
+  schedule:
+    # Weekly security rescan every Monday at 06:00 UTC
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+# Strict least privilege at workflow level; jobs request only what they need.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  REGISTRY: ghcr.io
+  LOCAL_IMAGE: dependabot-bash-demo:ci
+
+jobs:
+  lint:
+    name: Lint Bash & Dockerfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Validate Bash syntax and lint with ShellCheck
+        run: |
+          bash -n src/app.sh tests/test_app.sh
+          shellcheck --severity=style --shell=bash src/app.sh tests/test_app.sh
+
+      - name: Lint Dockerfile with Hadolint (Red Hat trusted registries)
+        uses: hadolint/hadolint-action@2a66e89f53d0771bb131a7fa31f3136336094aa6 # v3.4.0
+        with:
+          dockerfile: Dockerfile
+          config: .hadolint.yaml
+
+  test:
+    name: Run Bash Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Run automated Bash test suite
+        run: bash tests/test_app.sh
+
+  build-and-scan:
+    name: Build, OpenShift Smoke Test & Security Scan
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+
+      - name: Extract OCI metadata
+        id: meta
+        uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9 # v6.1.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix=sha-
+
+      - name: Read application version
+        id: app
+        run: |
+          version="$(bash src/app.sh --version)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build container image locally for testing and scanning
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ env.LOCAL_IMAGE }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APP_VERSION=${{ steps.app.outputs.version }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || 'unknown' }}
+            VCS_REF=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test under OpenShift restricted-v2 SCC constraints
+        run: |
+          set -euo pipefail
+
+          # Simulate OpenShift restricted-v2 SCC:
+          # - Arbitrary non-root UID (1000680000) + GID 0 (root group)
+          # - Read-only root filesystem with writable /tmp tmpfs
+          # - All Linux capabilities dropped + no-new-privileges
+          OPENSHIFT_FLAGS=(
+            --user 1000680000:0
+            --read-only
+            --tmpfs /tmp:rw,noexec,nosuid,size=16m
+            --cap-drop=ALL
+            --security-opt=no-new-privileges
+          )
+
+          echo "=== Test 1: --version ==="
+          docker run --rm "${OPENSHIFT_FLAGS[@]}" "${LOCAL_IMAGE}" --version
+
+          echo "=== Test 2: --once with arbitrary OpenShift UID ==="
+          once_out="$(docker run --rm "${OPENSHIFT_FLAGS[@]}" "${LOCAL_IMAGE}" --once)"
+          echo "$once_out"
+          echo "$once_out" | grep -q '"uid":1000680000'
+          echo "$once_out" | grep -q '"gid":0'
+
+          echo "=== Test 3: daemon mode + healthcheck + graceful SIGTERM ==="
+          cid="$(docker run -d "${OPENSHIFT_FLAGS[@]}" -e INTERVAL_SECONDS=10 "${LOCAL_IMAGE}")"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+
+          healthy=false
+          for _ in $(seq 1 20); do
+            if docker exec "$cid" /opt/app/app.sh --healthcheck; then
+              healthy=true
+              break
+            fi
+            sleep 0.5
+          done
+
+          if [[ "$healthy" != true ]]; then
+            docker logs "$cid"
+            echo "Container failed to become healthy under OpenShift constraints" >&2
+            exit 1
+          fi
+
+          docker stop -t 10 "$cid"
+          exit_code="$(docker inspect "$cid" --format '{{.State.ExitCode}}')"
+          echo "Container exit code after SIGTERM: ${exit_code}"
+          test "$exit_code" -eq 0
+
+      - name: Scan container image with Trivy (SARIF report)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: sarif
+          output: trivy-image-results.sarif
+          severity: CRITICAL,HIGH,MEDIUM
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Upload Trivy SARIF results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        if: always()
+        # continue-on-error avoids failing on private repositories without GitHub Advanced Security
+        continue-on-error: true
+        with:
+          sarif_file: trivy-image-results.sarif
+          category: trivy-container-image
+
+      - name: Fail build on fixable CRITICAL/HIGH container vulnerabilities
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Scan Dockerfile and OpenShift manifests for misconfigurations
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+  publish:
+    name: Publish Multi-Arch Image, SBOM & SLSA Attestation
+    needs: [build-and-scan]
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Compute lowercase image name and app version
+        id: vars
+        run: |
+          echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "version=$(bash src/app.sh --version)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU for multi-arch builds
+        uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a # v4.3.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract tags and labels for GHCR
+        id: meta
+        uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9 # v6.1.0
+        with:
+          images: ${{ steps.vars.outputs.image }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push multi-arch OCI image with SBOM and provenance
+        id: build-push
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APP_VERSION=${{ steps.vars.outputs.version }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || 'unknown' }}
+            VCS_REF=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Generate GitHub SLSA Build Provenance Attestation
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        with:
+          subject-name: ${{ steps.vars.outputs.image }}
+          subject-digest: ${{ steps.build-push.outputs.digest }}
+          push-to-registry: true

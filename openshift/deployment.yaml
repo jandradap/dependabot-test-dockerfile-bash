@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dependabot-bash-demo
+  labels:
+    app.kubernetes.io/name: dependabot-bash-demo
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: dependabot-test
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dependabot-bash-demo
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dependabot-bash-demo
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      # Compliant with OpenShift restricted-v2 SCC:
+      # Do NOT hardcode runAsUser so OpenShift injects a UID from the project's range.
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          # Replace tag with an immutable @sha256 digest for production deployments
+          image: ghcr.io/jandradap/dependabot-test-dockerfile-bash:main
+          imagePullPolicy: Always
+          env:
+            - name: APP_NAME
+              value: dependabot-bash-demo
+            - name: LOG_LEVEL
+              value: INFO
+            - name: INTERVAL_SECONDS
+              value: "30"
+            - name: HEALTH_FILE
+              value: /tmp/app.healthy
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          livenessProbe:
+            exec:
+              command:
+                - /opt/app/app.sh
+                - --healthcheck
+            initialDelaySeconds: 5
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command:
+                - /opt/app/app.sh
+                - --healthcheck
+            initialDelaySeconds: 3
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 2
+          volumeMounts:
+            - name: tmp-volume
+              mountPath: /tmp
+      volumes:
+        - name: tmp-volume
+          emptyDir:
+            sizeLimit: 16Mi
